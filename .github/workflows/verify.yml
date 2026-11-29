@@ -23,14 +23,14 @@ jobs:
       - run: npm run test:policy
       - run: npm run test:android-doubles
       - name: Generate tablet candidate documentation from the live MCP registry
-        if: github.ref_name == 'charles-tablet-release'
+        if: github.ref_name == 'charles-tablet-release' || github.base_ref == 'charles-tablet-release' || hashFiles('docs/tablet-catalog.sha256') != ''
         run: npm run docs:tools
       - run: npm run check:docs
       - name: Check generated tablet catalog against the versioned reference
-        if: github.ref_name == 'charles-tablet-release'
+        if: github.ref_name == 'charles-tablet-release' || github.base_ref == 'charles-tablet-release' || hashFiles('docs/tablet-catalog.sha256') != ''
         run: sha256sum -c docs/tablet-catalog.sha256
       - name: Preserve generated candidate tool reference
-        if: github.ref_name == 'charles-tablet-release'
+        if: github.ref_name == 'charles-tablet-release' || github.base_ref == 'charles-tablet-release' || hashFiles('docs/tablet-catalog.sha256') != ''
         uses: actions/upload-artifact@v4
         with:
           name: tablet-generated-tool-reference
@@ -53,15 +53,15 @@ jobs:
       - name: Install pinned Android SDK components
         run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
       - name: Compile and lint the original Android source
-        if: github.ref_name != 'charles-tablet-release'
+        if: github.ref_name != 'charles-tablet-release' && github.base_ref != 'charles-tablet-release' && hashFiles('docs/tablet-catalog.sha256') == ''
         working-directory: android
         run: ./gradlew --no-daemon assembleRelease lintRelease
       - name: Compile and lint without release credentials
-        if: github.ref_name == 'charles-tablet-release'
+        if: github.ref_name == 'charles-tablet-release' || github.base_ref == 'charles-tablet-release' || hashFiles('docs/tablet-catalog.sha256') != ''
         working-directory: android
         run: ./gradlew --no-daemon compileReleaseJavaWithJavac lintRelease
       - name: Prove missing release key stops packaging
-        if: github.ref_name == 'charles-tablet-release'
+        if: github.ref_name == 'charles-tablet-release' || github.base_ref == 'charles-tablet-release' || hashFiles('docs/tablet-catalog.sha256') != ''
         working-directory: android
         shell: bash
         run: |
