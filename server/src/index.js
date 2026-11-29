@@ -13,7 +13,7 @@ const normalizePhoneToken=value=>{
 };
 try {
   const bridge = createBridge({publicUrl:process.env.PUBLIC_URL,phoneToken:normalizePhoneToken(process.env.PHONE_TOKEN),adminPassword:process.env.ADMIN_PASSWORD,
-    stateFile:resolve('runtime/oauth.private.json'),trustProxy:process.env.TRUST_PROXY === 'true'});
+    stateFile:resolve('runtime/oauth.private.json'),trustProxy:process.env.TRUST_PROXY === 'true',oauthDiagnostics:process.env.CHARLES_OAUTH_DIAGNOSTICS === '1'});
   const port = Number(process.env.PORT ?? 8787), host = process.env.BIND_ADDRESS ?? '127.0.0.1';
   bridge.server.listen(port,host,() => console.log(`Phone MCP écoute sur ${host}:${port}. Publiez via votre proxy HTTPS.`));
   for (const signal of ['SIGINT','SIGTERM']) process.on(signal,async () => { await bridge.close(); process.exit(0); });
