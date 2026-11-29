@@ -25,6 +25,23 @@ export function installOAuth(app, config) {
     for (const map of [pending,codes,access,refresh,clients]) for (const [key,value] of map) if (value.expires < now) map.delete(key);
     persist();
   }, 60000).unref();
+  // Optional bounded diagnostics: never emit identifiers, URLs, scopes, headers or tokens.
+  let diagnosticWindow = 0, diagnosticCount = 0;
+  const reject = (res, route, reason, error = 'invalid_request', status = 400) => {
+    if (config.oauthDiagnostics === true || typeof config.oauthDiagnostic === 'function') {
+      const now = Date.now();
+      if (now - diagnosticWindow >= 60000) { diagnosticWindow = now; diagnosticCount = 0; }
+      if (diagnosticCount < 30) {
+        diagnosticCount++;
+        const event = {event:'oauth_rejected',route,reason,status};
+        try {
+          if (typeof config.oauthDiagnostic === 'function') config.oauthDiagnostic(event);
+          else console.warn(JSON.stringify(event));
+        } catch { /* diagnostics must not affect authentication */ }
+      }
+    }
+    return res.status(status).json({error});
+  };
   const invalid = (res, error = 'invalid_request', status = 400) => res.status(status).json({error});
   const limited = (limit, windowMs) => rateLimit({windowMs,limit,standardHeaders:'draft-8',legacyHeaders:false});
   app.get('/.well-known/oauth-authorization-server', (_req,res) => res.json(metadata));
@@ -53,12 +70,16 @@ export function installOAuth(app, config) {
   });
   app.get('/authorize',limited(60,600000), (req,res) => {
     const q = req.query, client = clients.get(q.client_id);
-    if (!client || client.expires < Date.now() || !client.redirect_uris.some(uri => matchesRedirectUri(uri,q.redirect_uri))
-      || q.response_type !== 'code' || q.code_challenge_method !== 'S256' || typeof q.code_challenge !== 'string'
-      || !/^[A-Za-z0-9_-]{43}$/.test(q.code_challenge) || (q.state && (typeof q.state !== 'string' || q.state.length > 2048))
-      || (q.resource && q.resource !== config.resource) || pending.size >= 1000) return invalid(res);
+    if (!client) return reject(res,'authorize','client_unknown_or_cleaned');
+    if (client.expires < Date.now()) return reject(res,'authorize','client_expired');
+    if (!client.redirect_uris.some(uri => matchesRedirectUri(uri,q.redirect_uri))) return reject(res,'authorize','redirect_mismatch');
+    if (q.response_type !== 'code') return reject(res,'authorize','response_type');
+    if (q.code_challenge_method !== 'S256' || typeof q.code_challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(q.code_challenge)) return reject(res,'authorize','pkce');
+    if (q.state && (typeof q.state !== 'string' || q.state.length > 2048)) return reject(res,'authorize','state_format');
+    if (q.resource && q.resource !== config.resource) return reject(res,'authorize','resource_mismatch');
+    if (pending.size >= 1000) return reject(res,'authorize','pending_limit');
     const scopes = String(q.scope ?? 'phone.read phone.write').split(' ').filter(Boolean);
-    if (!scopes.length || scopes.some(s => !scopesSupported.includes(s))) return invalid(res,'invalid_scope');
+    if (!scopes.length || scopes.some(s => !scopesSupported.includes(s))) return reject(res,'authorize','scope','invalid_scope');
     const nonce = randomToken();
     pending.set(digest(nonce),{clientId:q.client_id,redirectUri:q.redirect_uri,challenge:q.code_challenge,state:q.state,
       scopes,approvalId:randomUUID(),approved:false,expires:Date.now()+300000});
@@ -107,30 +128,44 @@ export function installOAuth(app, config) {
   });
   function issue(grant) {
     const bearer = randomToken(), renewal = randomToken();
-    access.set(digest(bearer),{...grant,expires:Date.now()+3600000});
-    refresh.set(digest(renewal),{...grant,expires:Date.now()+30*86400000});
+    const now = Date.now(), renewalExpiry = now+30*86400000;
+    access.set(digest(bearer),{...grant,expires:now+3600000});
+    refresh.set(digest(renewal),{...grant,expires:renewalExpiry});
+    // A successful authenticated exchange must not leave its registration expiring
+    // before the refresh token just issued. Never restore an unknown/expired client.
+    const client = clients.get(grant.clientId);
+    if (client && client.expires >= now) client.expires = Math.max(client.expires,renewalExpiry);
     persist();
     return {access_token:bearer,refresh_token:renewal,token_type:'Bearer',expires_in:3600,scope:grant.scopes.join(' ')};
   }
   app.post('/token',limited(60,600000),(req,res) => {
     const body = req.body ?? {}, client = clients.get(body.client_id);
     res.set('Cache-Control','no-store'); res.set('Pragma','no-cache');
-    if (!client || client.expires < Date.now()) return invalid(res,'invalid_client');
-    if (body.resource && body.resource !== config.resource) return invalid(res,'invalid_target');
+    if (!client) return reject(res,'token','client_unknown_or_cleaned','invalid_client');
+    if (client.expires < Date.now()) return reject(res,'token','client_expired','invalid_client');
+    if (body.resource && body.resource !== config.resource) return reject(res,'token','resource_mismatch','invalid_target');
     if (body.grant_type === 'authorization_code') {
       const hashed = digest(body.code), grant = codes.get(hashed);
       if (!grant || grant.expires < Date.now() || grant.clientId !== body.client_id || grant.redirectUri !== body.redirect_uri
         || typeof body.code_verifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier)
-        || !sameSecret(createHash('sha256').update(body.code_verifier).digest('base64url'),grant.challenge)) return invalid(res,'invalid_grant');
+        || !sameSecret(createHash('sha256').update(body.code_verifier).digest('base64url'),grant.challenge)) return reject(res,'token','authorization_code_rejected','invalid_grant');
       codes.delete(hashed); return res.json(issue({clientId:grant.clientId,scopes:grant.scopes,family:randomUUID()}));
     }
     if (body.grant_type === 'refresh_token') {
       const hashed = digest(body.refresh_token), grant = refresh.get(hashed);
-      if (!grant || grant.expires < Date.now() || grant.clientId !== body.client_id) return invalid(res,'invalid_grant');
-      if (body.scope && body.scope !== grant.scopes.join(' ')) return invalid(res,'invalid_scope');
+      if (!grant) return reject(res,'token','refresh_unknown_rotated_or_cleaned','invalid_grant');
+      if (grant.expires < Date.now()) return reject(res,'token','refresh_expired','invalid_grant');
+      if (grant.clientId !== body.client_id) return reject(res,'token','refresh_client_mismatch','invalid_grant');
+      // Scope order is not significant (RFC 6749 §3.3). Keep exact set equality;
+      // no expansion, narrowing, or changes to the stored grant.
+      if (body.scope) {
+        if (typeof body.scope !== 'string') return reject(res,'token','refresh_scope_mismatch','invalid_scope');
+        const requested = new Set(body.scope.split(' ')), original = new Set(grant.scopes);
+        if (requested.size !== original.size || [...requested].some(s => !original.has(s))) return reject(res,'token','refresh_scope_mismatch','invalid_scope');
+      }
       refresh.delete(hashed); return res.json(issue(grant));
     }
-    return invalid(res,'unsupported_grant_type');
+    return reject(res,'token','grant_type','unsupported_grant_type');
   });
   app.post('/revoke',limited(60,600000),(req,res) => {
     const hashed = digest(req.body?.token), grant = access.get(hashed) ?? refresh.get(hashed);
@@ -145,7 +180,7 @@ export function installOAuth(app, config) {
     const grant = typeof header === 'string' && /^Bearer [A-Za-z0-9_-]+$/.test(header) ? access.get(digest(header.slice(7))) : null;
     if (!grant || grant.expires < Date.now()) {
       res.set('WWW-Authenticate',`Bearer resource_metadata="${config.publicUrl}/.well-known/oauth-protected-resource/mcp", scope="phone.read phone.write"`);
-      return invalid(res,'invalid_token',401);
+      return reject(res,'mcp',grant?'access_expired':typeof header==='string'&&/^Bearer [A-Za-z0-9_-]+$/.test(header)?'access_unknown_or_cleaned':'bearer_missing_or_malformed','invalid_token',401);
     }
     req.phoneGrant = grant; next();
   }

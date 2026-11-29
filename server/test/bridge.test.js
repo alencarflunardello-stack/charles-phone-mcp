@@ -407,3 +407,51 @@ test('authorization identifies the service, escapes client identity and supports
   assert.equal(target.searchParams.get('error'),'access_denied');
   assert.equal(target.searchParams.get('state'),'denial');
 });
+
+
+test('refresh accepts an equivalent scope set but rejects expansion, narrowing, and replay',async t=>{
+  const f=await fixture(t), tokens=await grant(f), body={grant_type:'refresh_token',client_id:tokens.client.client_id,refresh_token:tokens.refresh_token};
+  for(const scope of ['phone.read','phone.read phone.write extra','phone.read  phone.write',['phone.read','phone.write']]){
+    const response=await f.post('/token',{...body,scope});
+    assert.equal(response.status,400);assert.equal((await response.json()).error,'invalid_scope');
+  }
+  const response=await f.post('/token',{...body,scope:'phone.write phone.read'});
+  assert.equal(response.status,200);const rotated=await response.json();assert.equal(rotated.scope,'phone.read phone.write');
+  assert.equal((await f.post('/token',body)).status,400);
+  await f.post('/revoke',{token:rotated.refresh_token,client_id:tokens.client.client_id});
+  assert.equal((await f.post('/mcp',{}, {Authorization:`Bearer ${rotated.access_token}`})).status,401);
+});
+test('successful refresh aligns registration expiry with the issued refresh grant, without reviving expired clients',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'phone-mcp-lifetime-test-')),stateFile=join(dir,'oauth.private.json');
+  t.after(()=>{for(const name of ['oauth.private.json','oauth.private.json.tmp']){const p=join(dir,name);if(existsSync(p))unlinkSync(p);}rmdirSync(dir);});
+  const first=await fixture(t,{stateFile}),tokens=await grant(first);
+  await first.bridge.close();
+  const data=JSON.parse(readFileSync(stateFile,'utf8')),entry=data.clients.find(([id])=>id===tokens.client.client_id);
+  entry[1].expires=Date.now()+600000;
+  writeFileSync(stateFile,JSON.stringify(data),{mode:0o600});
+  const second=await fixture(t,{stateFile});
+  const response=await second.post('/token',{grant_type:'refresh_token',client_id:tokens.client.client_id,refresh_token:tokens.refresh_token});
+  assert.equal(response.status,200);const rotated=await response.json();
+  await second.bridge.close();
+  const saved=JSON.parse(readFileSync(stateFile,'utf8'));
+  const client=saved.clients.find(([id])=>id===tokens.client.client_id)[1];
+  const refresh=saved.refresh.find(([,g])=>g.clientId===tokens.client.client_id)[1];
+  assert.ok(client.expires>=refresh.expires);
+  // An expired registration must not be silently resurrected by an otherwise valid refresh token.
+  client.expires=Date.now()-1000;writeFileSync(stateFile,JSON.stringify(saved),{mode:0o600});
+  const third=await fixture(t,{stateFile});
+  const rejected=await third.post('/token',{grant_type:'refresh_token',client_id:tokens.client.client_id,refresh_token:rotated.refresh_token});
+  assert.equal(rejected.status,400);assert.equal((await rejected.json()).error,'invalid_client');
+});
+test('OAuth diagnostic events are bounded and contain only fixed categories',async t=>{
+  const events=[],f=await fixture(t,{oauthDiagnostic:event=>events.push(event)});
+  const secret='synthetic-sensitive-input-not-for-diagnostics';
+  const query=new URLSearchParams({client_id:secret,redirect_uri:'https://untrusted.example/'+secret,state:secret});
+  const auth=await fetch(f.base+'/authorize?'+query);assert.equal(auth.status,400);
+  assert.deepEqual(events[0],{event:'oauth_rejected',route:'authorize',reason:'client_unknown_or_cleaned',status:400});
+  const tokens=await grant(f),body={grant_type:'refresh_token',client_id:tokens.client.client_id,refresh_token:secret};
+  for(let i=0;i<35;i++)assert.equal((await f.post('/token',body)).status,400);
+  assert.equal(events.length,30);assert.ok(events.some(e=>e.reason==='refresh_unknown_rotated_or_cleaned'));
+  assert.doesNotMatch(JSON.stringify(events),new RegExp(secret));
+  assert.ok(events.every(e=>Object.keys(e).sort().join(',')==='event,reason,route,status'));
+});
